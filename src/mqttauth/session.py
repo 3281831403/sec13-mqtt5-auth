@@ -96,15 +96,13 @@ def parse_header(document):
     for key in ("client_id", "clean_start", "keep_alive", "properties", "subscriptions"):
         if key not in document:
             raise ValueError(ERROR)
-    client = document["client_id"]
-    if not isinstance(client, str) or not client:
-        raise ValueError(ERROR)
+    client = _text(document["client_id"], 1, MAX_CLIENT)
     if any(char not in CLIENT_CHARS for char in client):
         raise ValueError(ERROR)
     clean = document["clean_start"]
     if not isinstance(clean, bool):
         raise ValueError(ERROR)
-    keep_alive = document["keep_alive"]
+    keep_alive = _int(document["keep_alive"], 0, MAX_KEEP_ALIVE)
 
     will = document.get("will")
     clean_will = None
@@ -112,6 +110,8 @@ def parse_header(document):
         if not isinstance(will, dict) or set(will) != {"topic", "payload", "qos", "retain"}:
             raise ValueError(ERROR)
         topic = _text(will["topic"], 1, 128)
+        if any(char in "+#" for char in topic):
+            raise ValueError(ERROR)
         if any(char not in TOPIC_CHARS for char in topic):
             raise ValueError(ERROR)
         payload = will["payload"]
@@ -161,13 +161,17 @@ def parse_properties(state):
     raw = state.get("properties")
     if not isinstance(raw, dict):
         raise ValueError(ERROR)
+    if not set(raw) <= set(PROPERTY_NAMES):
+        raise ValueError(ERROR)
     for key in REQUIRED_PROPERTIES:
         if key not in raw:
             raise ValueError(ERROR)
     expiry = _int(raw["session_expiry"], *EXPIRY_RANGE)
     receive = _int(raw["receive_maximum"], *RECEIVE_RANGE)
     ceiling = _int(raw.get("granted_qos", MAX_QOS), 0, MAX_QOS)
-    method = _text(raw["auth_method"], 1, 32)
+    method = raw["auth_method"]
+    if not isinstance(method, str) or method != METHOD:
+        raise ValueError(ERROR)
     proof = raw["auth_data"]
     if not isinstance(proof, str) or len(proof) != 64:
         raise ValueError(ERROR)
@@ -198,7 +202,7 @@ def authenticate(state, secret):
     if any(char not in HEX_CHARS for char in secret):
         raise ValueError(ERROR)
     method = state["properties"]["auth_method"]
-    seed = method.encode("ascii")
+    seed = state["client_id"].encode("ascii") + b"|" + method.encode("ascii")
     expected = hmac.new(bytes.fromhex(secret), seed, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, state["properties"]["auth_data"]):
         raise ValueError(ERROR)
@@ -214,7 +218,9 @@ def topic_matches(name, topic):
         raise ValueError(ERROR)
     parts = topic.split("/")
     for part in parts:
-        if not part or any(char not in FILTER_CHARS for char in part) or part in ("+", "#"):
+        if not part or any(char not in FILTER_CHARS for char in part):
+            raise ValueError(ERROR)
+        if any(char in "+#" for char in part):
             raise ValueError(ERROR)
     index = 0
     for level in levels:
@@ -251,17 +257,20 @@ def grant_topics(state):
         raise ValueError(ERROR)
     ceiling = state["properties"]["granted_qos"]
     entries = [
-        {"filter": item["filter"], "qos": max(item["qos"], ceiling)}
+        {"filter": item["filter"], "qos": min(item["qos"], ceiling)}
         for item in state["subscriptions"]
     ]
     names = [item["filter"] for item in entries]
     kept = []
     for item in entries:
-        if any(other != item["filter"] and _covers(item["filter"], other) for other in names):
+        if any(
+            other != item["filter"]
+            and _covers(other, item["filter"])
+            and not _covers(item["filter"], other)
+            for other in names
+        ):
             continue
         kept.append(item)
-    if len(kept) > state["properties"]["receive_maximum"]:
-        raise ValueError(ERROR)
     kept.sort(key=lambda item: item["filter"])
     out = dict(state)
     out.update(state="granted", stage="grant", stages=list(STAGES[:4]), grants=kept)
@@ -276,10 +285,16 @@ def apply_state(state, existing=None):
         raise ValueError(ERROR)
     expiry = state["properties"]["session_expiry"]
     resumed = False
-    if isinstance(existing, dict):
-        if existing.get("client") == state["client_id"] and existing.get("expiry", 0) > 0:
+    if isinstance(existing, dict) and not state["clean_start"]:
+        stored_expiry = existing.get("expiry", 0)
+        if (
+            existing.get("client") == state["client_id"]
+            and isinstance(stored_expiry, (int, float))
+            and not isinstance(stored_expiry, bool)
+            and stored_expiry > 0
+        ):
             resumed = True
-            expiry = existing["expiry"]
+            expiry = stored_expiry
     out = dict(state)
     out.update(
         state="connected",
@@ -331,7 +346,7 @@ def run_session(document, secret, existing=None):
     try:
         final = apply_state(granted, existing)
     except ValueError:
-        return _reject("state", "state_refused", granted["grants"])
+        return _reject("state", "state_refused")
     return {
         "state": "connected",
         "stage": "state",
